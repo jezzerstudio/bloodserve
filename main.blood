@@ -1,0 +1,343 @@
+namespace bloodserve
+
+// bloodserve: a tiny static file server written in Blood (pre-alpha
+// 0.0.28), in the spirit of `python3 -m http.server`. HTTP/1.1 over
+// std.sys.Net directly (no pkg/http dependency): one connection at a
+// time, GET/HEAD, index.html, directory listings, common MIME types,
+// 404s, and a request log. Not for production: no TLS, no keep-alive,
+// no range requests, no concurrency.
+
+pub fn mime_for(path: str) -> str {
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".html") || low.ends_with(".htm") { return "text/html; charset=utf-8" }
+    if low.ends_with(".css") { return "text/css; charset=utf-8" }
+    if low.ends_with(".js") || low.ends_with(".mjs") { return "text/javascript; charset=utf-8" }
+    if low.ends_with(".json") { return "application/json" }
+    if low.ends_with(".txt") || low.ends_with(".md") { return "text/plain; charset=utf-8" }
+    if low.ends_with(".png") { return "image/png" }
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") { return "image/jpeg" }
+    if low.ends_with(".gif") { return "image/gif" }
+    if low.ends_with(".svg") { return "image/svg+xml" }
+    if low.ends_with(".webp") { return "image/webp" }
+    if low.ends_with(".ico") { return "image/x-icon" }
+    if low.ends_with(".pdf") { return "application/pdf" }
+    if low.ends_with(".zip") { return "application/zip" }
+    if low.ends_with(".gz") { return "application/gzip" }
+    if low.ends_with(".tar") { return "application/x-tar" }
+    if low.ends_with(".mp3") { return "audio/mpeg" }
+    if low.ends_with(".mp4") { return "video/mp4" }
+    if low.ends_with(".wasm") { return "application/wasm" }
+    if low.ends_with(".xml") { return "application/xml" }
+    if low.ends_with(".csv") { return "text/csv; charset=utf-8" }
+    "application/octet-stream"
+}
+
+pub fn hex_val(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i64() }
+    -1i64
+}
+
+pub fn url_decode(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 37u8 && i + 2u64 < bytes.len() {
+            let hi = hex_val(bytes[i + 1u64])
+            let lo = hex_val(bytes[i + 2u64])
+            if hi >= 0i64 && lo >= 0i64 {
+                out.push_byte((hi * 16i64 + lo).to_u8())
+                i += 3u64
+                continue
+            }
+        }
+        if bytes[i] == 43u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(bytes[i])
+        }
+        i += 1u64
+    }
+    let r = try out.to_str()
+    r.ok() ?? ""
+}
+
+// Map a request path onto root, or "" when it tries to escape root.
+pub fn safe_join(root: str, url_path: str) -> str {
+    let path = url_path.clone()
+    let q: i64 = -1i64
+    let bytes: [u8] = path
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 63u8 { q = i.to_i64(); break }
+        i += 1u64
+    }
+    if q >= 0i64 { path = path[0..q.to_u64()].clone() }
+    let decoded = url_decode(path)
+    let parts = decoded.split("/")
+    let out = root.clone()
+    let j: u64 = 0u64
+    while j < parts.len() {
+        let part = parts[j]
+        j += 1u64
+        if part.len() == 0u64 || part == "." { continue }
+        if part == ".." { return "" }
+        out = std.path.join(out, part)
+    }
+    out
+}
+
+pub fn html_escape(text: str) -> str {
+    let out = ""
+    let bytes: [u8] = text
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 38u8 { out.push("&amp;") }
+        else if b == 60u8 { out.push("&lt;") }
+        else if b == 62u8 { out.push("&gt;") }
+        else if b == 34u8 { out.push("&quot;") }
+        else { out.push(text[i..i + 1u64].clone()) }
+        i += 1u64
+    }
+    out
+}
+
+pub fn listing_html(url_path: str, names: Vec<str>, is_dir: Vec<bool>) -> str {
+    let out = "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>Index of ${html_escape(url_path)}</title></head><body>\n<h1>Index of ${html_escape(url_path)}</h1>\n<ul>\n"
+    if url_path != "/" {
+        out.push("<li><a href=\"../\">../</a></li>\n")
+    }
+    let i: u64 = 0u64
+    while i < names.len() {
+        let suffix = if is_dir[i] { "/" } else { "" }
+        out.push("<li><a href=\"${html_escape(names[i])}${suffix}\">${html_escape(names[i])}${suffix}</a></li>\n")
+        i += 1u64
+    }
+    out.push("</ul>\n<hr><p>bloodserve 0.1.0</p></body></html>\n")
+    out
+}
+
+pub fn response_head(status: u64, reason: str, mime: str, length: u64) -> str {
+    "HTTP/1.1 ${status} ${reason}\r\nContent-Type: ${mime}\r\nContent-Length: ${length}\r\nConnection: close\r\nServer: bloodserve/0.1.0\r\n\r\n"
+}
+
+pub fn usage() -> str {
+    "bloodserve 0.1.0 -- static file server written in Blood\nusage: bloodserve [OPTIONS] [DIR]\n  -p, --port PORT   port to listen on (default 8000)\n      --host ADDR   IPv4 address to bind (default 0.0.0.0)\n  --help / --version\nServes DIR (default .) with index.html, directory listings, common\nMIME types and 404s. One connection at a time; GET/HEAD only.\n"
+}
+
+pub struct Reply {
+    status: u64,
+    head: str,
+    body: Vec<u8>,
+}
+
+pub fn text_reply(status: u64, reason: str, text: str) -> Reply {
+    let body: Vec<u8> = []
+    let bytes: [u8] = text
+    let i: u64 = 0u64
+    while i < bytes.len() { body.push(bytes[i]); i += 1u64 }
+    Reply {
+        status: status,
+        head: response_head(status, reason, "text/plain; charset=utf-8", body.len()),
+        body: move body,
+    }
+}
+
+pub fn handle(root: str, method: str, url_path: str) -> Reply needs { std.sys.Fs } {
+    if method != "GET" && method != "HEAD" {
+        return text_reply(405u64, "Method Not Allowed", "405 Method Not Allowed\n")
+    }
+    let fs_path = safe_join(root, url_path)
+    if fs_path.len() == 0u64 {
+        return text_reply(403u64, "Forbidden", "403 Forbidden\n")
+    }
+    let entries = try std.sys.Fs.list(fs_path)
+    if entries is .Ok(list) {
+        let index = std.path.join(fs_path, "index.html")
+        let index_data = try std.sys.Fs.read(index)
+        if index_data is .Ok(bytes) {
+            return Reply {
+                status: 200u64,
+                head: response_head(200u64, "OK", mime_for(index), bytes.len()),
+                body: bytes,
+            }
+        }
+        let names: Vec<str> = []
+        let dirs: Vec<bool> = []
+        for e in list {
+            names.push(e.name.clone())
+            dirs.push(e.kind == .Dir)
+        }
+        let html = listing_html(url_path, names, dirs)
+        let body: Vec<u8> = []
+        let hb: [u8] = html
+        let i: u64 = 0u64
+        while i < hb.len() { body.push(hb[i]); i += 1u64 }
+        return Reply {
+            status: 200u64,
+            head: response_head(200u64, "OK", "text/html; charset=utf-8", body.len()),
+            body: move body,
+        }
+    }
+    let data = try std.sys.Fs.read(fs_path)
+    if data is .Ok(bytes) {
+        return Reply {
+            status: 200u64,
+            head: response_head(200u64, "OK", mime_for(fs_path), bytes.len()),
+            body: bytes,
+        }
+    }
+    text_reply(404u64, "Not Found", "404 Not Found: ${url_path}\n")
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let root = "."
+        let port: u64 = 8000u64
+        let host = "0.0.0.0"
+        let ai: u64 = 0u64
+        while ai < args.len() {
+            let a = args[ai].clone()
+            ai += 1u64
+            if a == "--help" || a == "-h" {
+                std.sys.Stdio.write_out(usage())?
+                return
+            } else if a == "--version" {
+                std.sys.Stdio.write_out("bloodserve 0.1.0 (Blood 0.0.28)\n")?
+                return
+            } else if a == "-p" || a == "--port" || a == "--host" {
+                if ai >= args.len() {
+                    std.sys.Stdio.eprintln("bloodserve: ${a} needs a value")
+                    std.os.exit(2u8)
+                }
+                if a == "--host" {
+                    host = args[ai].clone()
+                } else {
+                    let r: Option<u64> = try std.num.parse_u64(args[ai])
+                    port = r ?? 0u64
+                    if port == 0u64 || port > 65535u64 {
+                        std.sys.Stdio.eprintln("bloodserve: port must be 1..65535")
+                        std.os.exit(2u8)
+                    }
+                }
+                ai += 1u64
+            } else if a.starts_with("--port=") {
+                let r: Option<u64> = try std.num.parse_u64(a[7u64..a.len()].clone())
+                port = r ?? 0u64
+                if port == 0u64 || port > 65535u64 {
+                    std.sys.Stdio.eprintln("bloodserve: port must be 1..65535")
+                    std.os.exit(2u8)
+                }
+            } else if a.starts_with("-") && a.len() > 1u64 {
+                std.sys.Stdio.eprintln("bloodserve: unknown flag ${a}")
+                std.os.exit(2u8)
+            } else {
+                root = a
+            }
+        }
+        let ip_r = try std.sys.Ipv4Addr.parse(host)
+        if ip_r.is_err() {
+            std.sys.Stdio.eprintln("bloodserve: bad --host '${host}' (IPv4 only)")
+            std.os.exit(2u8)
+        }
+        let ip = ip_r.ok() ?? std.sys.Ipv4Addr.UNSPECIFIED
+        let addr = std.sys.SocketAddr.V4 { ip: ip, port: port.to_u16() }
+        let listener_r = try std.sys.Net.listen(addr, std.sys.ListenOptions {})
+        if listener_r.is_err() {
+            std.sys.Stdio.eprintln("bloodserve: cannot listen on ${host}:${port}")
+            std.os.exit(1u8)
+        }
+        let listener = match move listener_r {
+            .Ok(fd) => fd,
+            .Err(_) => { std.os.exit(1u8); std.sys.Net.listen(addr, std.sys.ListenOptions {})? },
+        }
+        std.sys.Stdio.eprintln("bloodserve: serving ${root} at http://${host}:${port}/ (Ctrl-C to stop)")
+        while true {
+            let served = try serve_one(listener, root)
+            let _ = served
+        }
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+pub fn serve_one(listener: std.os.Fd, root: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+        let conn = std.sys.Net.accept(listener)?
+                        let buf = std.bytes.Bytes.new()
+        let got: u64 = 0u64
+        while got < 65536u64 {
+            let n_r = try std.sys.Net.recv_upto(conn, mut buf, 16384u64)
+            if n_r is .Ok(n) {
+                if n == 0u64 { break }
+                got += n
+                let view = buf.view_of()
+                if contains_header_end(view) { break }
+            } else {
+                break
+            }
+        }
+        let req_r = try buf.to_str()
+        let request = req_r.ok() ?? ""
+        let first_line = request.lines()
+        let method = ""
+        let url_path = "/"
+        if first_line.len() > 0u64 {
+            let parts = first_line[0].split(" ")
+            if parts.len() >= 2u64 {
+                method = parts[0].clone()
+                url_path = parts[1].clone()
+            }
+        }
+        let reply = if method.len() == 0u64 {
+            text_reply(400u64, "Bad Request", "400 Bad Request\n")
+        } else {
+            handle(root, method, url_path)
+        }
+        let head_r = try std.sys.Net.send(conn, reply.head)
+        let _ = head_r
+        if method != "HEAD" && reply.body.len() > 0u64 {
+            let body_r = try std.sys.Net.send(conn, reply.body)
+            let _ = body_r
+        }
+        std.sys.Stdio.eprintln("${method} ${url_path} ${reply.status} ${reply.body.len()}")
+        std.sys.Net.close_quiet(move conn)
+}
+
+pub fn contains_header_end(data: [u8]) -> bool {
+    if data.len() < 4u64 { return false }
+    let i: u64 = 0u64
+    while i + 3u64 < data.len() {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "mime types" {
+    assert mime_for("index.html") == "text/html; charset=utf-8"
+    assert mime_for("photo.JPG") == "image/jpeg"
+    assert mime_for("data.bin") == "application/octet-stream"
+}
+
+test "url decode and traversal guard" {
+    assert url_decode("/a%20b/%41") == "/a b/A"
+    assert safe_join("root", "/../etc/passwd") == ""
+    assert safe_join("root", "/sub/../x") == ""
+    assert safe_join("root", "/a/b.txt?x=1") == "root/a/b.txt"
+    assert safe_join("root", "/") == "root"
+}
+
+test "listing escapes html" {
+    let names: Vec<str> = []
+    names.push("<x>.txt")
+    let dirs: Vec<bool> = []
+    dirs.push(false)
+    let html = listing_html("/", names, dirs)
+    assert html.contains("&lt;x&gt;.txt")
+    assert response_head(404u64, "Not Found", "text/plain", 3u64).contains("404 Not Found")
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "bloodserve"
+    version: "0.1.0"
+    entry: "bloodserve.main"
+    ffi: Ffi {}
+}
